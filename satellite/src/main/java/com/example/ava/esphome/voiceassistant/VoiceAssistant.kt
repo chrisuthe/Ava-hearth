@@ -6,10 +6,12 @@ import com.example.ava.esphome.Connected
 import com.example.ava.esphome.Disconnected
 import com.example.ava.esphome.EspHomeState
 import com.example.ava.esphome.voiceassistant.VoiceTimer.Companion.timerFromEvent
+import com.example.esphomeproto.api.SubscribeVoiceAssistantRequest
 import com.example.esphomeproto.api.VoiceAssistantAnnounceRequest
 import com.example.esphomeproto.api.VoiceAssistantConfigurationRequest
 import com.example.esphomeproto.api.VoiceAssistantEventResponse
 import com.example.esphomeproto.api.VoiceAssistantSetConfiguration
+import com.example.esphomeproto.api.VoiceAssistantSubscribeFlag
 import com.example.esphomeproto.api.VoiceAssistantTimerEvent
 import com.example.esphomeproto.api.VoiceAssistantTimerEventResponse
 import com.example.esphomeproto.api.voiceAssistantConfigurationResponse
@@ -57,6 +59,7 @@ class VoiceAssistant(
 
     private var pipeline: VoicePipeline? = null
     private var announcement: Announcement? = null
+    private var wakeWordAudioWanted = false
     private val _pendingTimers = MutableStateFlow<Map<String, VoiceTimer>>(emptyMap())
     private val _ringingTimer = MutableStateFlow<VoiceTimer?>(null)
 
@@ -103,11 +106,18 @@ class VoiceAssistant(
 
     suspend fun onDisconnected() {
         isConnected.value = false
+        wakeWordAudioWanted = false
         resetState(Disconnected)
     }
 
     suspend fun handleMessage(message: MessageLite) {
         when (message) {
+            is SubscribeVoiceAssistantRequest -> {
+                wakeWordAudioWanted = message.subscribe &&
+                    (message.flags and VoiceAssistantSubscribeFlag.VOICE_ASSISTANT_SUBSCRIBE_WAKE_WORD_AUDIO_VALUE) != 0
+                Timber.i("Voice assistant subscribe=${message.subscribe} flags=${message.flags} wakeWordAudioWanted=$wakeWordAudioWanted")
+            }
+
             is VoiceAssistantConfigurationRequest -> subscription.emit(
                 voiceAssistantConfigurationResponse {
                     availableWakeWords += voiceInput.getAvailableWakeWords().map {
@@ -202,20 +212,20 @@ class VoiceAssistant(
             is AudioResult.Audio -> pipeline?.processMicAudio(audioResult.audio)
 
             is AudioResult.WakeDetected ->
-                onWakeDetected(audioResult.wakeWord)
+                onWakeDetected(audioResult)
 
             is AudioResult.StopDetected ->
                 onStopDetected()
         }
     }
 
-    private suspend fun onWakeDetected(wakeWordPhrase: String) {
+    private suspend fun onWakeDetected(wake: AudioResult.WakeDetected) {
         // Allow using the wake word to stop the timer.
         // TODO: Should the assistant also wake?
         if (isRinging) {
             doStopTimer()
         } else {
-            doWakeAssistant(wakeWordPhrase)
+            doWakeAssistant(wake.wakeWord, wakeDetected = wake)
         }
     }
 
@@ -229,7 +239,8 @@ class VoiceAssistant(
 
     private suspend fun doWakeAssistant(
         wakeWordPhrase: String = "",
-        isContinueConversation: Boolean = false
+        isContinueConversation: Boolean = false,
+        wakeDetected: AudioResult.WakeDetected? = null,
     ) {
         // Multiple wake detections from the same wake word can be triggered
         // so ensure the assistant is only woken once. Currently this is
@@ -237,16 +248,29 @@ class VoiceAssistant(
         // on the first wake detection and checking for that here.
         if (pipeline?.state == Listening) return
 
-        Timber.d("Wake assistant")
+        Timber.d("Wake assistant (wakeWordAudioWanted=$wakeWordAudioWanted)")
         resetState()
         pipeline = createPipeline()
-        if (!isContinueConversation) {
+        if (wakeWordAudioWanted && wakeDetected != null && !isContinueConversation) {
+            // Home Assistant Next-Generation Voice: stream the pre-roll + live
+            // audio immediately without pausing for a wake chime or ducking yet.
+            // Ducking and UI listening state happen once HA confirms the wake
+            // word; if HA rejects it as a false positive, the turn ends silently.
+            pipeline?.startWithWakeWordAudio(
+                wakeWordPhrase = wakeDetected.wakeWord,
+                wakeWordId = wakeDetected.wakeWordId,
+                preRollAudio = wakeDetected.preRollAudio,
+                probability = wakeDetected.probability,
+                probabilityCutoff = wakeDetected.probabilityCutoff,
+            )
+        } else if (!isContinueConversation) {
             voiceOutput.duck()
             // Start streaming audio only after the wake sound has finished
             voiceOutput.playWakeSound {
                 scope.launch { pipeline?.start(wakeWordPhrase) }
             }
         } else {
+            voiceOutput.duck()
             pipeline?.start()
         }
     }
@@ -256,7 +280,6 @@ class VoiceAssistant(
         voiceOutput = voiceOutput,
         sendMessage = { subscription.emit(it) },
         listeningChanged = {
-            if (it) voiceOutput.duck()
             voiceInput.isStreaming = it
         },
         stateChanged = { _state.value = it },

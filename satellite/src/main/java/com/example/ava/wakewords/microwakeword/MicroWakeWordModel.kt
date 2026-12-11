@@ -7,9 +7,11 @@ import java.nio.ByteBuffer
 class MicroWakeWordModel(
     val id: String,
     model: ByteBuffer,
-    private val probabilityCutoff: Float,
+    val probabilityCutoff: Float,
     private val slidingWindowSize: Int
 ) : AutoCloseable {
+    var lastAverageProbability: Float = 0f
+        private set
     private val interpreter: Interpreter = Interpreter(model)
     private val inputTensorBuffer: TensorBuffer
     private val outputScale: Float
@@ -62,7 +64,9 @@ class MicroWakeWordModel(
         if (probabilities.size == slidingWindowSize)
             probabilities.removeFirst()
         probabilities.add(probability)
-        return probabilities.size == slidingWindowSize && probabilities.average() > probabilityCutoff
+        val avg = probabilities.average().toFloat()
+        lastAverageProbability = avg
+        return probabilities.size == slidingWindowSize && avg > probabilityCutoff
     }
 
     override fun close() {

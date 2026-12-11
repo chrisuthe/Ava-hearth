@@ -13,9 +13,12 @@ import com.example.ava.stubs.StubVoiceOutput
 import com.example.esphomeproto.api.VoiceAssistantAnnounceFinished
 import com.example.esphomeproto.api.VoiceAssistantEvent
 import com.example.esphomeproto.api.VoiceAssistantRequest
+import com.example.esphomeproto.api.VoiceAssistantSubscribeFlag
+import com.example.esphomeproto.api.subscribeVoiceAssistantRequest
 import com.example.esphomeproto.api.voiceAssistantAnnounceRequest
 import com.example.esphomeproto.api.voiceAssistantEventData
 import com.example.esphomeproto.api.voiceAssistantEventResponse
+import com.google.protobuf.ByteString
 import com.google.protobuf.MessageLite
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
@@ -637,6 +640,71 @@ class VoiceAssistantTest {
         // Should be ducked and in the listening state
         assertEquals(true, voiceOutput.isDucked)
         assertEquals(Listening, voiceAssistant.state.value)
+        voiceAssistant.close()
+    }
+
+    @Test
+    fun should_verify_wake_word_audio_when_subscribed_with_wake_word_audio_flag() = runTest {
+        val voiceInput = StubVoiceInput()
+        val voiceOutput = object : StubVoiceOutput(wakeSound = "wake") {
+            var isDucked = false
+            val played = mutableListOf<String>()
+            override fun play(mediaUris: Iterable<String>, onCompletion: () -> Unit) {
+                played.addAll(mediaUris)
+                onCompletion()
+            }
+            override fun duck() {
+                isDucked = true
+            }
+            override fun unDuck() {
+                isDucked = false
+            }
+        }
+        val voiceAssistant = createVoiceAssistant(
+            voiceInput = voiceInput,
+            voiceOutput = voiceOutput
+        )
+        val sentMessages = mutableListOf<MessageLite>()
+        val messageJob = voiceAssistant.subscribe().onEach { sentMessages.add(it) }.launchIn(this)
+
+        voiceAssistant.handleMessage(subscribeVoiceAssistantRequest {
+            subscribe = true
+            flags = VoiceAssistantSubscribeFlag.VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO_VALUE or
+                VoiceAssistantSubscribeFlag.VOICE_ASSISTANT_SUBSCRIBE_WAKE_WORD_AUDIO_VALUE
+        })
+        advanceUntilIdle()
+
+        voiceInput.audioResults.emit(
+            AudioResult.WakeDetected(
+                wakeWord = "Okay Nabu",
+                wakeWordId = "okay_nabu",
+                preRollAudio = ByteString.copyFrom(ByteArray(2048)),
+                probability = 0.90f,
+                probabilityCutoff = 0.85f
+            )
+        )
+        advanceUntilIdle()
+
+        // Should start immediately without playing wake sound or ducking yet
+        assertEquals(emptyList(), voiceOutput.played)
+        assertEquals(false, voiceOutput.isDucked)
+        assertEquals(true, voiceInput.isStreaming)
+        assertEquals(1, sentMessages.size)
+        val req = sentMessages[0] as VoiceAssistantRequest
+        assertEquals("okay_nabu", req.wakeWordId)
+        assertEquals(2048, req.wakeWordAudioBytes)
+
+        // Rejection returns silently to Connected without ducking or error
+        voiceAssistant.handleMessage(voiceAssistantEventResponse {
+            eventType = VoiceAssistantEvent.VOICE_ASSISTANT_WAKE_WORD_REJECTED
+        })
+        advanceUntilIdle()
+
+        assertEquals(false, voiceInput.isStreaming)
+        assertEquals(false, voiceOutput.isDucked)
+        assertEquals(Connected, voiceAssistant.state.value)
+
+        messageJob.cancel()
         voiceAssistant.close()
     }
 }

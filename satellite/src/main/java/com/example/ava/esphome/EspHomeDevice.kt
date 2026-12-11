@@ -158,8 +158,10 @@ class EspHomeDevice(
                 sendMessage(listEntitiesDoneResponse { })
             }
 
-            is SubscribeVoiceAssistantRequest -> isSubscribedToVoiceAssistant.value =
-                message.subscribe
+            is SubscribeVoiceAssistantRequest -> {
+                isSubscribedToVoiceAssistant.value = message.subscribe
+                voiceAssistant.handleMessage(message)
+            }
 
             is VoiceAssistantConfigurationRequest,
             is VoiceAssistantSetConfiguration,

@@ -331,4 +331,132 @@ class VoicePipelineTest {
 
         assert(errorPlayed)
     }
+
+    @Test
+    fun startWithWakeWordAudio_should_send_metadata_drain_pre_roll_and_confirm_on_wake_word_end() = runTest {
+        val sentMessages = mutableListOf<MessageLite>()
+        var listening = false
+        val states = mutableListOf<EspHomeState>()
+        var duckCount = 0
+        val pipeline = createPipeline(
+            voiceOutput = object : StubVoiceOutput() {
+                override fun duck() {
+                    duckCount++
+                }
+            },
+            sendMessage = { sentMessages.add(it) },
+            listeningChanged = { listening = it },
+            stateChanged = { states.add(it) }
+        )
+
+        val preRoll = ByteString.copyFrom(ByteArray(2500) { (it % 251).toByte() })
+        pipeline.startWithWakeWordAudio(
+            wakeWordPhrase = "Okay Nabu",
+            wakeWordId = "okay_nabu",
+            preRollAudio = preRoll,
+            probability = 0.92f,
+            probabilityCutoff = 0.85f
+        )
+
+        // Streaming starts immediately, but UI/ducking wait for server verification
+        assertEquals(true, listening)
+        assertEquals(0, duckCount)
+        assertEquals(emptyList(), states)
+        assertEquals(1, sentMessages.size)
+        val req = sentMessages[0] as VoiceAssistantRequest
+        assertEquals(true, req.start)
+        assertEquals("Okay Nabu", req.wakeWordPhrase)
+        assertEquals("okay_nabu", req.wakeWordId)
+        assertEquals(2500, req.wakeWordAudioBytes)
+        assertEquals(0.92f, req.wakeWordProbability)
+        assertEquals(0.85f, req.wakeWordProbabilityCutoff)
+
+        // RUN_START immediately drains buffered pre-roll (1024 + 1024 + 452 = 3 chunks) without ducking yet
+        sentMessages.clear()
+        pipeline.handleEvent(voiceAssistantEventResponse {
+            eventType = VoiceAssistantEvent.VOICE_ASSISTANT_RUN_START
+        })
+        assertEquals(3, sentMessages.size)
+        assertEquals(2500, sentMessages.sumOf { (it as VoiceAssistantAudio).data.size() })
+        assertEquals(0, duckCount)
+        assertEquals(emptyList(), states)
+
+        // WAKE_WORD_END confirms the wake word -> duck and transition to Listening
+        pipeline.handleEvent(voiceAssistantEventResponse {
+            eventType = VoiceAssistantEvent.VOICE_ASSISTANT_WAKE_WORD_END
+        })
+        assertEquals(1, duckCount)
+        assertEquals(listOf<EspHomeState>(Listening), states)
+    }
+
+    @Test
+    fun startWithWakeWordAudio_should_silently_end_on_wake_word_rejected() = runTest {
+        var listening = false
+        var state: EspHomeState = Connected
+        var endedCalled = false
+        var errorPlayed = false
+        var duckCount = 0
+        val pipeline = createPipeline(
+            voiceOutput = object : StubVoiceOutput() {
+                override fun duck() {
+                    duckCount++
+                }
+                override suspend fun playErrorSound(onCompletion: () -> Unit) {
+                    errorPlayed = true
+                }
+            },
+            listeningChanged = { listening = it },
+            stateChanged = { state = it },
+            ended = { endedCalled = true }
+        )
+
+        pipeline.startWithWakeWordAudio(
+            wakeWordPhrase = "Okay Nabu",
+            wakeWordId = "okay_nabu",
+            preRollAudio = ByteString.copyFrom(ByteArray(1024)),
+            probability = 0.86f,
+            probabilityCutoff = 0.85f
+        )
+        pipeline.handleEvent(voiceAssistantEventResponse {
+            eventType = VoiceAssistantEvent.VOICE_ASSISTANT_RUN_START
+        })
+        pipeline.handleEvent(voiceAssistantEventResponse {
+            eventType = VoiceAssistantEvent.VOICE_ASSISTANT_WAKE_WORD_REJECTED
+        })
+
+        assertEquals(false, listening)
+        assertEquals(Connected, state)
+        assertEquals(true, endedCalled)
+        assertEquals(false, errorPlayed)
+        assertEquals(0, duckCount)
+    }
+
+    @Test
+    fun startWithWakeWordAudio_should_silently_end_on_no_wake_word_error() = runTest {
+        var endedCalled = false
+        var errorPlayed = false
+        val pipeline = createPipeline(
+            voiceOutput = object : StubVoiceOutput() {
+                override suspend fun playErrorSound(onCompletion: () -> Unit) {
+                    errorPlayed = true
+                }
+            },
+            ended = { endedCalled = true }
+        )
+
+        pipeline.startWithWakeWordAudio(
+            wakeWordPhrase = "Okay Nabu",
+            wakeWordId = "okay_nabu",
+            preRollAudio = ByteString.copyFrom(ByteArray(1024)),
+            probability = 0.86f,
+            probabilityCutoff = 0.85f
+        )
+        pipeline.handleEvent(voiceAssistantEventResponse {
+            eventType = VoiceAssistantEvent.VOICE_ASSISTANT_ERROR
+            data += voiceAssistantEventData { name = "code"; value = "no_wake_word" }
+        })
+
+        assertEquals(true, endedCalled)
+        assertEquals(false, errorPlayed)
+    }
 }

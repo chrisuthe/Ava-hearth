@@ -2,8 +2,10 @@ package com.example.ava
 
 import com.example.ava.esphome.microphone.Microphone
 import com.example.ava.esphome.voiceassistant.AudioResult
+import com.example.ava.esphome.voiceassistant.PcmRingBuffer
 import com.example.ava.esphome.voiceassistant.VoiceInputImpl
 import com.example.ava.esphome.wakeword.WakeWord
+import com.example.ava.esphome.wakeword.WakeWordDetection
 import com.example.ava.settings.SettingState
 import com.example.ava.stubs.StubMicrophone
 import com.example.ava.stubs.StubWakeWord
@@ -159,5 +161,53 @@ class VoiceInputTest {
 
         val result = voiceInput.start().first()
         assert(result is AudioResult.StopDetected)
+    }
+
+    @Test
+    fun should_include_pre_roll_and_probability_metadata_on_wake_detected() = runTest {
+        val wakeWords = listOf(stubWakeWordWithId(id = "okay_nabu", wakeWord = "Okay Nabu"))
+        val chunk = ByteArray(1024) { (it % 127).toByte() }
+        val voiceInput = createVoiceInput(
+            microphone = object : StubMicrophone() {
+                override fun read(): ByteBuffer = ByteBuffer.wrap(chunk)
+            },
+            wakeWord = object : StubWakeWord() {
+                private var reads = 0
+                override fun detectWithMetadata(audio: ByteBuffer): List<WakeWordDetection> {
+                    reads++
+                    return if (reads == 2) {
+                        listOf(WakeWordDetection(id = "okay_nabu", probability = 0.91f, probabilityCutoff = 0.85f))
+                    } else {
+                        emptyList()
+                    }
+                }
+            },
+            availableWakeWords = wakeWords
+        )
+
+        val result = voiceInput.start().first() as AudioResult.WakeDetected
+        assertEquals("Okay Nabu", result.wakeWord)
+        assertEquals("okay_nabu", result.wakeWordId)
+        assertEquals(0.91f, result.probability)
+        assertEquals(0.85f, result.probabilityCutoff)
+        assertEquals(2048, result.preRollAudio.size())
+    }
+
+    @Test
+    fun pcm_ring_buffer_should_preserve_chronological_order_across_wrap_around() {
+        val ring = PcmRingBuffer(capacity = 6)
+        ring.write(byteArrayOf(1, 2, 3, 4))
+        assertEquals(listOf<Byte>(1, 2, 3, 4), ring.snapshot().toList())
+
+        // Wrap around: keeps last 6 bytes [3, 4, 5, 6, 7, 8]
+        ring.write(byteArrayOf(5, 6, 7, 8))
+        assertEquals(listOf<Byte>(3, 4, 5, 6, 7, 8), ring.snapshot().toList())
+
+        // Oversized write: keeps last 6 bytes [13, 14, 15, 16, 17, 18]
+        ring.write(byteArrayOf(9, 10, 11, 12, 13, 14, 15, 16, 17, 18))
+        assertEquals(listOf<Byte>(13, 14, 15, 16, 17, 18), ring.snapshot().toList())
+
+        ring.clear()
+        assertEquals(0, ring.snapshot().size)
     }
 }

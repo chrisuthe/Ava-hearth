@@ -30,6 +30,7 @@ class VoicePipeline(
     private var continueConversation = false
     private val micAudioBuffer = ArrayDeque<ByteString>()
     private var isRunning = false
+    private var awaitingVerification = false
     private var ttsStreamUrl: String? = null
     private var ttsPlayed = false
 
@@ -41,11 +42,51 @@ class VoicePipeline(
      * Calls the stateChanged and listeningChanged callbacks with the initial state.
      */
     suspend fun start(wakeWordPhrase: String = "") {
+        awaitingVerification = false
         stateChanged(state)
         listeningChanged(state == Listening)
         sendMessage(voiceAssistantRequest {
             start = true
             this.wakeWordPhrase = wakeWordPhrase
+        })
+    }
+
+    /**
+     * Starts a Next-Generation Voice pipeline run with pre-roll wake-word audio
+     * for server-side verification ("second opinion") and one-breath commands.
+     *
+     * Mic streaming begins immediately without announcing `Listening` or ducking
+     * media yet; if Home Assistant rejects the wake word, the run ends silently.
+     */
+    suspend fun startWithWakeWordAudio(
+        wakeWordPhrase: String,
+        wakeWordId: String,
+        preRollAudio: ByteString,
+        probability: Float,
+        probabilityCutoff: Float,
+    ) {
+        awaitingVerification = true
+        micAudioBuffer.clear()
+        // Split pre-roll into 1024-byte (32 ms) frames so it streams cleanly
+        // over ESPHome's TCP API ahead of live mic audio.
+        val chunkBytes = 1024
+        var offset = 0
+        val total = preRollAudio.size()
+        while (offset < total) {
+            val end = minOf(offset + chunkBytes, total)
+            micAudioBuffer.addLast(preRollAudio.substring(offset, end))
+            offset = end
+        }
+        listeningChanged(true)
+        sendMessage(voiceAssistantRequest {
+            start = true
+            this.wakeWordPhrase = wakeWordPhrase
+            if (wakeWordId.isNotEmpty()) this.wakeWordId = wakeWordId
+            if (total > 0) {
+                this.wakeWordAudioBytes = total
+                this.wakeWordProbability = probability
+                this.wakeWordProbabilityCutoff = probabilityCutoff
+            }
         })
     }
 
@@ -58,6 +99,7 @@ class VoicePipeline(
             sendMessage(voiceAssistantRequest { start = false })
         }
         isRunning = false
+        awaitingVerification = false
         ttsPlayed = false
         continueConversation = false
         micAudioBuffer.clear()
@@ -76,10 +118,38 @@ class VoicePipeline(
                 ttsPlayed = false
                 // Prepare TTS playback
                 ttsStreamUrl = voiceEvent.dataList.firstOrNull { data -> data.name == "url" }?.value
-                // Init the player early so it gains system audio focus, this ducks any
-                // background audio whilst the microphone is capturing voice
-                voiceOutput.duck()
-                updateState(Listening)
+                // Drain pre-roll / buffered audio immediately so HA's second-opinion
+                // verifier gets the full wake word audio without waiting for the next mic chunk.
+                drainMicBuffer()
+                if (!awaitingVerification) {
+                    // Init the player early so it gains system audio focus, this ducks any
+                    // background audio whilst the microphone is capturing voice
+                    voiceOutput.duck()
+                    updateState(Listening)
+                }
+            }
+
+            VoiceAssistantEvent.VOICE_ASSISTANT_WAKE_WORD_END,
+            VoiceAssistantEvent.VOICE_ASSISTANT_STT_START -> {
+                if (awaitingVerification) {
+                    Timber.d("Wake word verified by Home Assistant (${voiceEvent.eventType})")
+                    awaitingVerification = false
+                    voiceOutput.duck()
+                    stateChanged(Listening)
+                }
+            }
+
+            VoiceAssistantEvent.VOICE_ASSISTANT_WAKE_WORD_REJECTED -> {
+                Timber.i("Wake word rejected by Home Assistant second-opinion check; ending silently")
+                awaitingVerification = false
+                continueConversation = false
+                // Silently end without playing an error sound or ducking.
+                isRunning = false
+                micAudioBuffer.clear()
+                listeningChanged(false)
+                _state = Connected
+                stateChanged(Connected)
+                ended(false)
             }
 
             VoiceAssistantEvent.VOICE_ASSISTANT_STT_VAD_END, VoiceAssistantEvent.VOICE_ASSISTANT_STT_END -> {
@@ -131,6 +201,18 @@ class VoicePipeline(
                 val code = voiceEvent.dataList.firstOrNull { it.name == "code" }?.value ?: "unknown"
                 val message = voiceEvent.dataList.firstOrNull { it.name == "message" }?.value
                     ?: "Unknown error"
+                if (awaitingVerification && code == "no_wake_word") {
+                    Timber.i("Wake word not confirmed by Home Assistant ($code); ending silently")
+                    awaitingVerification = false
+                    continueConversation = false
+                    isRunning = false
+                    micAudioBuffer.clear()
+                    listeningChanged(false)
+                    _state = Connected
+                    stateChanged(Connected)
+                    ended(false)
+                    return
+                }
                 Timber.w("Voice assistant error ($code): $message")
                 updateState(VoiceError(message))
                 voiceOutput.playErrorSound {
@@ -169,6 +251,12 @@ class VoicePipeline(
         }
     }
 
+    private suspend fun drainMicBuffer() {
+        while (micAudioBuffer.isNotEmpty()) {
+            sendMessage(voiceAssistantAudio { data = micAudioBuffer.removeFirst() })
+        }
+    }
+
     /**
      * If the pipeline is not in the Listening state, drops the microphone audio.
      * Else either buffers the audio internally if the pipeline is not yet ready,
@@ -181,9 +269,7 @@ class VoicePipeline(
             micAudioBuffer.add(audio)
             Timber.d("Buffering mic audio, current size: ${micAudioBuffer.size}")
         } else {
-            while (micAudioBuffer.isNotEmpty()) {
-                sendMessage(voiceAssistantAudio { data = micAudioBuffer.removeFirst() })
-            }
+            drainMicBuffer()
             sendMessage(voiceAssistantAudio { data = audio })
         }
     }

@@ -1,6 +1,7 @@
 package com.example.ava.esphome.android.wakeword
 
 import com.example.ava.esphome.wakeword.WakeWord
+import com.example.ava.esphome.wakeword.WakeWordDetection
 import com.example.ava.wakewords.microwakeword.MicroWakeWordDetector
 import com.example.ava.wakewords.microwakeword.MicroWakeWordModel
 import com.example.ava.wakewords.models.WakeWordWithId
@@ -26,6 +27,15 @@ class MicroWakeWord() : WakeWord {
 
     override fun detect(audio: ByteBuffer) =
         detector?.detect(audio)?.map { it.id }?.toList() ?: emptyList()
+
+    override fun detectWithMetadata(audio: ByteBuffer): List<WakeWordDetection> =
+        detector?.detect(audio)?.map {
+            WakeWordDetection(
+                id = it.id,
+                probability = it.lastAverageProbability,
+                probabilityCutoff = it.probabilityCutoff,
+            )
+        }?.toList() ?: emptyList()
 
     override fun close() {
         clearWakeWords()
