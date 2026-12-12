@@ -18,6 +18,30 @@ Apache-2.0 §4(b) asks for a notice on changed files. In commit `938b4c6` we:
 - **Changed** `settings.gradle.kts` and `app/build.gradle.kts` to include the module and depend on it,
   and `.github/workflows/test.yml` to run its tests.
 
+In commit `79fee56` (`v0.6.2-hearth.2`) we added Home Assistant Labs next-generation voice
+secondary wake-word audio verification:
+
+- **Changed** `esphomeproto/src/main/proto/api.proto` and
+  `esphomeproto/src/main/java/com/example/esphomeproto/api/VoiceAssistantFeature.kt` to add
+  `WAKE_WORD_AUDIO` (`1 << 7`), `MULTI_CHANNEL_AUDIO` (`1 << 6`),
+  `VOICE_ASSISTANT_SUBSCRIBE_WAKE_WORD_AUDIO`, `VoiceAssistantRequest` wake-word audio/probability
+  fields, `VOICE_ASSISTANT_WAKE_WORD_REJECTED`, and `VoiceAssistantAudio.data2`.
+- **Changed** `satellite/src/main/java/com/example/ava/wakewords/microwakeword/MicroWakeWordModel.kt`,
+  `satellite/src/main/java/com/example/ava/esphome/wakeword/WakeWord.kt`, and
+  `satellite/src/main/java/com/example/ava/esphome/android/wakeword/MicroWakeWord.kt` to expose
+  wake-word probability and cutoff metadata (`detectWithMetadata`).
+- **Changed** `satellite/src/main/java/com/example/ava/esphome/voiceassistant/VoiceInput.kt`,
+  `satellite/src/main/java/com/example/ava/esphome/EspHomeDevice.kt`,
+  `satellite/src/main/java/com/example/ava/esphome/voiceassistant/VoiceAssistant.kt`,
+  `satellite/src/main/java/com/example/ava/esphome/voiceassistant/VoicePipeline.kt`, and
+  `app/src/main/java/com/example/ava/services/DeviceBuilder.kt` to buffer 1.5s of pre-roll PCM,
+  stream wake-word audio when subscribed with `VOICE_ASSISTANT_SUBSCRIBE_WAKE_WORD_AUDIO`, defer
+  ducking/Listening until server confirmation, and silently drop rejected wake words.
+- **Changed** `satellite/src/test/java/com/example/ava/VoiceInputTest.kt`,
+  `satellite/src/test/java/com/example/ava/VoicePipelineTest.kt`, and
+  `satellite/src/test/java/com/example/ava/VoiceAssistantTest.kt` to add unit tests for the ring
+  buffer, pre-roll streaming, confirmation, and silent rejection.
+
 <details>
 <summary>The 80 moved files</summary>
 
